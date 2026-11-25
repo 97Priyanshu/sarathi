@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.rate_limit import enforce_rate_limit
 from app.db.models import QueryLog
 from app.db.session import get_db
 from app.ingest.embed import GeminiEmbedder
@@ -118,7 +119,7 @@ async def _write_query_log(
     await db.commit()
 
 
-@router.post("/chat", response_model=ChatResponse)
+@router.post("/chat", response_model=ChatResponse, dependencies=[Depends(enforce_rate_limit)])
 async def chat(
     payload: ChatRequest,
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -182,7 +183,7 @@ async def chat(
     return ChatResponse(answer=answer, sources=sources, abstained=False)
 
 
-@router.post("/chat/stream")
+@router.post("/chat/stream", dependencies=[Depends(enforce_rate_limit)])
 async def chat_stream(
     payload: ChatRequest,
     db: AsyncSession = Depends(get_db),  # noqa: B008

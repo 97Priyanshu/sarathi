@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     MIN_SCORE: float = 0.35
     TOP_K: int = 5
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    RATE_LIMIT_PER_MINUTE: int = 10
+    DAILY_REQUEST_CAP: int = 200
 
     @property
     def cors_origins_list(self) -> list[str]:
