@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+httpx
+pydantic-settings
+sqlalchemy[asyncio]
+asyncpg
+alembic
+pgvector
+pymupdf
+python-multipart
+google-genai
+tenacity
+pytest
+pytest-asyncio
+ruff
