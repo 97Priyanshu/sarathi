@@ -10,10 +10,16 @@ from datetime import date
 from pathlib import Path
 
 from app.db.session import async_session_factory, engine
-from app.ingest.chunk import chunk_pages
+from app.ingest.chunk import DEFAULT_OVERLAP_CHARS, DEFAULT_TARGET_CHARS, chunk_pages
 from app.ingest.embed import GeminiEmbedder
 from app.ingest.extract import extract_pdf
-from app.ingest.store import DocumentMetadata, compute_file_hash, save_chunks, upsert_document
+from app.ingest.store import (
+    DocumentMetadata,
+    compute_file_hash,
+    save_chunks,
+    upsert_chunk_set,
+    upsert_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +64,17 @@ async def ingest_pdfs(
     input_path: Path,
     sources_path: Path | None,
     force: bool = False,
+    chunk_size: int = DEFAULT_TARGET_CHARS,
+    overlap: int = DEFAULT_OVERLAP_CHARS,
+    chunk_set: str = "default",
 ) -> None:
     """Run extraction, chunking, embedding, and DB persistence for PDFs."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError("overlap must be >= 0 and < chunk_size")
+    clean_chunk_set = chunk_set.strip() or "default"
+
     sources = load_sources_csv(sources_path)
     pdfs = discover_pdfs(input_path)
     if not pdfs:
@@ -67,6 +82,15 @@ async def ingest_pdfs(
         return
 
     embedder = GeminiEmbedder()
+
+    async with async_session_factory() as session:
+        await upsert_chunk_set(
+            session,
+            name=clean_chunk_set,
+            chunk_size=chunk_size,
+            overlap=overlap,
+        )
+        await session.commit()
 
     for pdf_path in pdfs:
         rel_path = pdf_path.as_posix()
@@ -86,25 +110,40 @@ async def ingest_pdfs(
                 page_count=extraction.page_count,
             )
 
-            doc, skipped_doc = await upsert_document(session, meta, force=force)
+            doc, skipped_doc = await upsert_document(
+                session,
+                meta,
+                force=force,
+                chunk_set=clean_chunk_set,
+            )
             if skipped_doc:
                 await session.rollback()
                 print(
-                    f"{rel_path}: skipped (already indexed) | "
+                    f"{rel_path} [{clean_chunk_set}]: skipped (already indexed) | "
                     f"pages={extraction.page_count} chunks=0 "
                     f"skipped_pages={len(extraction.skipped_pages)} "
                     f"embeddings_new=0 embeddings_reused=0"
                 )
                 continue
 
-            chunks = chunk_pages(extraction.pages)
+            chunks = chunk_pages(
+                extraction.pages,
+                target_chars=chunk_size,
+                overlap_chars=overlap,
+            )
             embed_result = await embedder.embed_texts(
                 session,
                 [c.text for c in chunks],
             )
-            inserted = await save_chunks(session, doc, chunks, embed_result.vectors)
+            inserted = await save_chunks(
+                session,
+                doc,
+                chunks,
+                embed_result.vectors,
+                chunk_set=clean_chunk_set,
+            )
             print(
-                f"{rel_path}: indexed | "
+                f"{rel_path} [{clean_chunk_set}]: indexed | "
                 f"pages={extraction.page_count} chunks={inserted} "
                 f"skipped_pages={len(extraction.skipped_pages)} "
                 f"embeddings_new={embed_result.new_count} "
@@ -134,6 +173,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Re-ingest and replace chunks for documents already in the database.",
     )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_TARGET_CHARS,
+        help=f"Target chunk size in characters (default: {DEFAULT_TARGET_CHARS}).",
+    )
+    parser.add_argument(
+        "--overlap",
+        type=int,
+        default=DEFAULT_OVERLAP_CHARS,
+        help=f"Chunk overlap in characters (default: {DEFAULT_OVERLAP_CHARS}).",
+    )
+    parser.add_argument(
+        "--chunk-set",
+        default="default",
+        help="Named chunk_set label to store chunks under (default: 'default').",
+    )
     return parser
 
 
@@ -143,6 +199,9 @@ async def _async_main(args: argparse.Namespace) -> None:
             input_path=args.input_path,
             sources_path=args.sources,
             force=args.force,
+            chunk_size=args.chunk_size,
+            overlap=args.overlap,
+            chunk_set=args.chunk_set,
         )
     finally:
         await engine.dispose()

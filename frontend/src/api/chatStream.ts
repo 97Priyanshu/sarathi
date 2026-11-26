@@ -1,9 +1,9 @@
-import type { SourceItem } from "../types";
+import type { HistoryTurn, SourceItem } from "../types";
 
 export interface StreamHandlers {
   onSources: (sources: SourceItem[], abstained: boolean) => void;
   onToken: (token: string) => void;
-  onDone: (abstained: boolean) => void;
+  onDone: (abstained: boolean, queryLogId?: string) => void;
   onError: (detail: string) => void;
 }
 
@@ -45,7 +45,9 @@ function parseSseFrame(
       handlers.onToken(token);
     }
   } else if (eventName === "done") {
-    handlers.onDone(Boolean(payload.abstained));
+    const queryLogId =
+      typeof payload.query_log_id === "string" ? payload.query_log_id : undefined;
+    handlers.onDone(Boolean(payload.abstained), queryLogId);
   } else if (eventName === "error") {
     const detail = typeof payload.detail === "string" ? payload.detail : "Request failed.";
     handlers.onError(detail);
@@ -56,14 +58,20 @@ export async function streamChat(
   question: string,
   handlers: StreamHandlers,
   signal?: AbortSignal,
+  history?: HistoryTurn[],
 ): Promise<void> {
+  const payload: { question: string; history?: HistoryTurn[] } = { question };
+  if (history && history.length > 0) {
+    payload.history = history;
+  }
+
   const response = await fetch(`${getApiBaseUrl()}/chat/stream`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
     },
-    body: JSON.stringify({ question }),
+    body: JSON.stringify(payload),
     signal,
   });
 

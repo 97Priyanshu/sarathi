@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import { streamChat } from "./api/chatStream";
 import { AnswerText } from "./components/AnswerText";
 import { CitationsPanel } from "./components/CitationsPanel";
-import type { ChatMessage, SourceItem } from "./types";
+import { FeedbackControls } from "./components/FeedbackControls";
+import type { ChatMessage, HistoryTurn, MessageFeedback, SourceItem } from "./types";
 
 const EXAMPLE_QUESTIONS: Array<{ label: string; lang: string }> = [
   {
@@ -54,6 +55,11 @@ export function App() {
     setInput("");
     setIsLoading(true);
 
+    const history: HistoryTurn[] = messages
+      .filter((m) => !m.isStreaming && !m.error && m.content.trim().length > 0)
+      .map((m) => ({ role: m.role, content: m.content }))
+      .slice(-6);
+
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
       role: "user",
@@ -92,11 +98,11 @@ export function App() {
               ),
             );
           },
-          onDone: (abstained) => {
+          onDone: (abstained, queryLogId) => {
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
-                  ? { ...m, abstained, isStreaming: false }
+                  ? { ...m, abstained, queryLogId, isStreaming: false }
                   : m,
               ),
             );
@@ -113,6 +119,7 @@ export function App() {
           },
         },
         controller.signal,
+        history,
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -281,6 +288,20 @@ export function App() {
                                 </button>
                               ))}
                             </div>
+                          )}
+
+                          {!msg.isStreaming && !msg.error && msg.queryLogId && (
+                            <FeedbackControls
+                              queryLogId={msg.queryLogId}
+                              submittedFeedback={msg.feedback}
+                              onSubmitted={(feedback: MessageFeedback) => {
+                                setMessages((prev) =>
+                                  prev.map((m) =>
+                                    m.id === msg.id ? { ...m, feedback } : m,
+                                  ),
+                                );
+                              }}
+                            />
                           )}
                         </>
                       )}

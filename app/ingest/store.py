@@ -9,11 +9,13 @@ from datetime import date
 from pathlib import Path
 
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Chunk, Document
+from app.db.models import Chunk, ChunkSet, Document
 from app.ingest.chunk import PageChunk
 from app.ingest.embed import compute_text_hash
+from app.retrieval.tokenize import tokenize_for_fts
 
 
 @dataclass(frozen=True)
@@ -39,21 +41,48 @@ def compute_file_hash(file_path: str | Path) -> str:
     return hasher.hexdigest()
 
 
+async def upsert_chunk_set(
+    session: AsyncSession,
+    name: str,
+    chunk_size: int,
+    overlap: int,
+) -> None:
+    """Create or update a named chunk_sets record."""
+    stmt = (
+        pg_insert(ChunkSet)
+        .values(name=name, chunk_size=chunk_size, overlap=overlap)
+        .on_conflict_do_update(
+            index_elements=["name"],
+            set_={"chunk_size": chunk_size, "overlap": overlap},
+        )
+    )
+    await session.execute(stmt)
+    await session.flush()
+
+
 async def upsert_document(
     session: AsyncSession,
     meta: DocumentMetadata,
     force: bool = False,
+    chunk_set: str = "default",
 ) -> tuple[Document, bool]:
-    """Upsert a Document by file_hash.
+    """Upsert a Document by file_hash for a given chunk_set.
 
-    Returns (document, skipped). When skipped is True, the document already
-    existed and force was False, so no chunks should be re-inserted.
+    Returns (document, skipped). When skipped is True, chunks for this
+    (document, chunk_set) already existed and force was False.
     """
     stmt = select(Document).where(Document.file_hash == meta.file_hash)
     existing = (await session.execute(stmt)).scalar_one_or_none()
 
     if existing is not None:
-        if not force:
+        has_set_chunks = (
+            await session.execute(
+                select(Chunk.id)
+                .where(Chunk.document_id == existing.id, Chunk.chunk_set == chunk_set)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if has_set_chunks is not None and not force:
             return existing, True
         existing.title = meta.title
         existing.scheme = meta.scheme
@@ -63,7 +92,9 @@ async def upsert_document(
         existing.file_name = meta.file_name
         existing.page_count = meta.page_count
         existing.status = "processing"
-        await session.execute(delete(Chunk).where(Chunk.document_id == existing.id))
+        await session.execute(
+            delete(Chunk).where(Chunk.document_id == existing.id, Chunk.chunk_set == chunk_set)
+        )
         await session.flush()
         return existing, False
 
@@ -88,6 +119,7 @@ async def save_chunks(
     document: Document,
     chunks: list[PageChunk],
     embeddings: list[list[float]],
+    chunk_set: str = "default",
 ) -> int:
     """Insert chunks with their embeddings and mark the document as indexed."""
     if len(chunks) != len(embeddings):
@@ -99,9 +131,11 @@ async def save_chunks(
         Chunk(
             id=uuid.uuid4(),
             document_id=document.id,
+            chunk_set=chunk_set,
             page_number=chunk.page,
             chunk_index=chunk.index,
             text=chunk.text,
+            fts_text=tokenize_for_fts(chunk.text),
             text_hash=compute_text_hash(chunk.text),
             language=chunk.language,
             char_count=len(chunk.text),

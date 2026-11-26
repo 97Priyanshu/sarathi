@@ -19,8 +19,9 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from app.core.config import get_settings
 from app.db.models import EmbeddingCache
 
-DEFAULT_BATCH_SIZE = 100
+DEFAULT_BATCH_SIZE = 25
 DEFAULT_TASK_TYPE = "RETRIEVAL_DOCUMENT"
+BATCH_DELAY_SECONDS = 16.0
 
 
 def compute_text_hash(text: str) -> str:
@@ -73,8 +74,8 @@ class GeminiEmbedder:
 
     @retry(
         retry=retry_if_exception(_is_retryable_error),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        stop=stop_after_attempt(5),
+        wait=wait_exponential(multiplier=5, min=15, max=65),
+        stop=stop_after_attempt(6),
         reraise=True,
     )
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
@@ -141,6 +142,8 @@ class GeminiEmbedder:
                         "embedding": vec,
                     }
                 )
+            if start + self.batch_size < len(missing_pairs):
+                await asyncio.sleep(BATCH_DELAY_SECONDS)
 
         if new_rows:
             insert_stmt = (

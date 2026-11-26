@@ -5,20 +5,22 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import AsyncIterator
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.api.chat import get_embedder, get_llm
+from app.api.chat import get_embedder, get_llm, get_rewriter
 from app.core.config import get_settings
 from app.db.models import EMBEDDING_DIM, Chunk, Document, QueryLog
 from app.db.session import get_db
 from app.ingest.embed import GeminiEmbedder, compute_text_hash
 from app.llm.gemini import GeminiLLM
 from app.main import app
+from app.retrieval.rewrite import QueryRewriter
 
 
 def _parse_sse(raw: str) -> list[tuple[str, dict[str, object]]]:
@@ -124,6 +126,7 @@ async def test_chat_endpoint_returns_cited_answer_and_logs() -> None:
             assert log.answer == body["answer"]
             assert len(log.retrieved_chunk_ids) == 1
             assert log.latency_ms["retrieval_ms"] >= 0
+            assert log.latency_ms["rerank_ms"] >= 0
             assert log.latency_ms["llm_first_token_ms"] >= 0
     finally:
         app.dependency_overrides.clear()
@@ -291,6 +294,101 @@ async def test_chat_rejects_invalid_citations() -> None:
     finally:
         app.dependency_overrides.clear()
         async with session_factory() as session:
+            await session.execute(delete(Document).where(Document.id == doc_id))
+            await session.commit()
+        await engine.dispose()
+
+
+async def test_chat_followup_with_history_retrieves_scheme_doc() -> None:
+    """Follow-up 'isme kitna paisa milta hai?' with history rewrites and retrieves the scheme."""
+    settings = get_settings()
+    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    doc_id, _ = await _seed_test_chunk(session_factory)
+    question = f"isme kitna paisa milta hai? {uuid.uuid4().hex}"
+
+    # 8 turns sent; backend should slice to the last 6 turns.
+    history = [
+        {"role": "user", "content": "oldest turn 1 should be dropped"},
+        {"role": "assistant", "content": "oldest turn 2 should be dropped"},
+        {"role": "user", "content": "Ladli Behna Yojana kya hai?"},
+        {"role": "assistant", "content": "Yeh Madhya Pradesh ki mahila kalyan yojana hai."},
+        {"role": "user", "content": "Kaun apply kar sakta hai?"},
+        {"role": "assistant", "content": "21 se 60 varsh ki mahilayein."},
+        {"role": "user", "content": "Documents kya lagte hain?"},
+        {"role": "assistant", "content": "Samagra ID aur Aadhaar card."},
+    ]
+
+    rewrite_payload = {
+        "standalone_question": "Ladli Behna Yojana mein kitna paisa milta hai?",
+        "variants": [
+            "लाड़ली बहना योजना में कितना पैसा मिलता है?",
+            "How much money is given under Ladli Behna Yojana?",
+        ],
+    }
+    mock_generate = AsyncMock(return_value=SimpleNamespace(text=json.dumps(rewrite_payload)))
+    mock_genai_client = MagicMock()
+    mock_genai_client.aio.models.generate_content = mock_generate
+    rewriter = QueryRewriter(client=mock_genai_client)
+
+    def _embed_side_effect(texts: list[str]) -> list[list[float]]:
+        vec_match = [1.0] + [0.0] * (EMBEDDING_DIM - 1)
+        vec_miss = [0.0, 1.0] + [0.0] * (EMBEDDING_DIM - 2)
+        out: list[list[float]] = []
+        for t in texts:
+            if "Ladli Behna" in t or "लाड़ली बहना" in t:
+                out.append(vec_match)
+            else:
+                out.append(vec_miss)
+        return out
+
+    mock_embedder = MagicMock(spec=GeminiEmbedder)
+    mock_embedder.embed_batch.side_effect = _embed_side_effect
+
+    seen_llm_questions: list[str] = []
+
+    class FakeLLM(GeminiLLM):
+        def __init__(self) -> None:
+            pass
+
+        async def stream_answer(self, q: str, chunks: object) -> AsyncIterator[str]:
+            seen_llm_questions.append(q)
+            yield "Beneficiaries receive Rs 1500 per month [1]."
+
+    async def override_db() -> AsyncIterator[AsyncSession]:
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_embedder] = lambda: mock_embedder
+    app.dependency_overrides[get_llm] = lambda: FakeLLM()
+    app.dependency_overrides[get_rewriter] = lambda: rewriter
+
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/chat",
+                json={"question": question, "top_k": 1, "history": history},
+            )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["abstained"] is False
+        assert body["answer"] == "Beneficiaries receive Rs 1500 per month [1]."
+        assert len(body["sources"]) == 1
+        assert body["sources"][0]["title"] == "Test Scheme Guidelines"
+        assert seen_llm_questions == ["Ladli Behna Yojana mein kitna paisa milta hai?"]
+
+        prompt_sent = mock_generate.call_args.kwargs["contents"]
+        assert "oldest turn 1 should be dropped" not in prompt_sent
+        assert "oldest turn 2 should be dropped" not in prompt_sent
+        assert "Ladli Behna Yojana kya hai?" in prompt_sent
+    finally:
+        app.dependency_overrides.clear()
+        async with session_factory() as session:
+            await session.execute(delete(QueryLog).where(QueryLog.question == question))
             await session.execute(delete(Document).where(Document.id == doc_id))
             await session.commit()
         await engine.dispose()

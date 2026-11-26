@@ -13,19 +13,22 @@ Government scheme circulars and guidelines are often long PDFs scattered across 
 ```mermaid
 flowchart LR
     U["User Browser (React + Vite + Tailwind)"] -->|POST /chat/stream SSE| API["FastAPI Backend"]
-    PDF["Official Scheme PDFs (data/raw)"] -->|PyMuPDF + Chunking| ING["Ingest CLI (app.ingest.cli)"]
-    ING -->|Gemini Embeddings| DB[("PostgreSQL + pgvector")]
+    PDF["Official Scheme PDFs (data/raw)"] -->|PyMuPDF + Chunking + chunk_set| ING["Ingest CLI (app.ingest.cli)"]
+    ING -->|Gemini Embeddings + Cache| DB[("PostgreSQL + pgvector + FTS")]
     API -->|Rate Limit & Daily Cap| RL["Per-IP + Daily Quota Guard"]
-    RL -->|Query Embedding| GEM_E["Gemini Embeddings API"]
-    GEM_E -->|Cosine Similarity| DB
-    DB -->|Top-K Chunks| API
-    API -->|Score < MIN_SCORE| ABST["Abstain (No Hallucination)"]
-    API -->|Prompt + Chunks| GEM_L["Gemini LLM (Streaming)"]
-    GEM_L -->|SSE Tokens + Sources| U
+    RL -->|Query Rewrite (off/auto/always)| RW["Gemini Query Rewriter"]
+    RW -->|Vector + Keyword + RRF| RET["Hybrid Retrieval (chunk_set filter)"]
+    RET -->|Optional LLM / Cohere Rerank| RR["Reranker"]
+    RR -->|Score < MIN_SCORE| ABST["Abstain (No Hallucination)"]
+    RR -->|Top-K Chunks + Prompt| GEM_L["Gemini LLM (Streaming)"]
+    GEM_L -->|SSE Tokens + Citations + QueryLog| U
+    U -->|Thumbs Up/Down| FB["POST /feedback -> feedback table"]
 ```
 
 Key design choices:
 - **No orchestration frameworks**: Custom RAG pipeline (`app/ingest`, `app/retrieval`, `app/llm`) for full transparency and debuggability.
+- **Hybrid retrieval + reranking**: Combines `pgvector` cosine similarity and PostgreSQL `simple` FTS via Reciprocal Rank Fusion (RRF), with optional query rewriting and LLM/Cohere reranking.
+- **Chunking experiments (`chunk_set`)**: Chunks are tagged with `chunk_set` (default `"default"`) and tracked in `chunk_sets`, reusing `embedding_cache` whenever chunk text is unchanged.
 - **Strict grounding**: Answers are restricted to retrieved chunks; citations are validated against retrieved indices, and low-confidence queries (`score < MIN_SCORE`) abstain automatically.
 - **Public demo protection**: In-memory sliding-window per-IP rate limiting (`RATE_LIMIT_PER_MINUTE`) and a global UTC daily request cap (`DAILY_REQUEST_CAP`) prevent quota exhaustion.
 
@@ -99,24 +102,45 @@ docker compose up -d
 
 ## Evaluation Results
 
-> Placeholder — populate after running the evaluation suite in `eval/`.
+Run the full experiment matrix (`mode x reranker x rewrite x chunk_set` at `temperature=0`) and regenerate `eval/results/summary.md` in one command:
 
-| Metric | Value | Notes |
-| --- | --- | --- |
-| Retrieval Recall@5 | _TBD_ | |
-| Citation Precision | _TBD_ | |
-| Groundedness / Faithfulness | _TBD_ | |
-| Abstention Accuracy (Out-of-Scope) | _TBD_ | |
-| Median First-Token Latency | _TBD_ | |
+```powershell
+.\.venv\Scripts\python.exe -m scripts.run_experiments
+```
+
+You can also customize dimensions or ingest an experimental `chunk_set` first:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.ingest.cli data/raw --sources data/sources.csv --chunk-size 600 --overlap 100 --chunk-set small_600
+.\.venv\Scripts\python.exe -m scripts.run_experiments --modes vector hybrid --rerankers none llm --rewrites off auto --chunk-sets default small_600
+```
+
+Baseline runs recorded on `eval/questions.sample.jsonl` (5 questions: 3 answerable, 2 unanswerable; `gemini-3.5-flash-lite`):
+
+| Mode | Reranker | Rewrite | Chunk Set | Hit@5 | MRR | Faithfulness | Correctness | Correct-Abstain | False-Abstain | p50 (ms) | p95 (ms) | Cost / Q (USD) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| hybrid | llm | off | default | 0.333 | 0.333 | - | - | 1.000 | 1.000 | 6931.6 | 16355.0 | - |
+| vector | none | auto | default | - | - | 0.800 | 0.200 | 0.000 | 0.000 | 10220.2 | 24126.8 | - |
+
+> Run `python -m scripts.run_experiments` against your indexed PostgreSQL database to populate the full matrix in `eval/results/summary.md`.
 
 ---
 
-## Limitations
+## Known Limitations
 
-- **Static PDF corpus**: Only answers from PDFs explicitly ingested into `data/raw/`; does not browse live government portals.
-- **Text-based PDFs**: Uses PyMuPDF text extraction; scanned/image-only PDFs without an OCR layer are skipped during extraction.
-- **In-memory rate limiter**: Rate limits and daily caps reset if the API container restarts and are per-instance (sufficient for a single-instance public demo).
-- **No conversational memory**: Each question is answered independently without multi-turn chat history.
+- **Hinglish vs Devanagari keyword matching**: PostgreSQL full-text search uses `to_tsvector('simple', ...)` on exact script tokens. A Latin-script Hinglish query cannot keyword-match Devanagari text in Hindi PDFs (`vector` or `hybrid` mode is required for cross-script retrieval).
+- **Legacy-font PDFs not ingested**: PyMuPDF extracts Unicode text only; scanned image-only PDFs without an OCR layer and older government circulars encoded in legacy non-Unicode fonts (e.g., Kruti Dev) are skipped or produce garbled text.
+- **LLM-judge bias**: End-to-end answer evaluation uses a single Gemini LLM-as-judge (`GeminiJudge`), which can exhibit self-preference, verbosity bias, or sensitivity to prompt wording.
+- **Static PDF corpus & in-memory rate limiter**: Answers come only from PDFs ingested into `data/raw/`, and rate limits/daily caps reset on container restart.
+
+---
+
+## What I Would Do Next
+
+1. **Cross-script Hinglish-to-Devanagari normalization**: Add phonetic transliteration or bilingual query expansion before FTS so Hinglish queries hit Hindi-only circulars in keyword search.
+2. **OCR + legacy-font conversion**: Add a pre-ingestion pipeline (Tesseract/Document AI for scans, Kruti Dev-to-Unicode converter for legacy MP circulars) so older scheme orders are searchable.
+3. **Larger human-verified eval set & multi-judge calibration**: Expand `eval/questions.jsonl` beyond the sample set and calibrate `GeminiJudge` against human annotations to measure judge agreement.
+4. **Production state**: Move rate limiting and daily quota counters to Redis, and add a lightweight admin UI for inspecting `weak-answers` and `chunk_sets`.
 
 ---
 

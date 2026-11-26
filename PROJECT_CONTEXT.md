@@ -14,6 +14,7 @@ explainability matter more than feature count.
 - Small readable modules, type hints, a test for each module, ruff clean.
 - Developer is on Windows 11 + PowerShell. Use Windows-compatible commands.
 - Do only what the current task asks. No extra features.
+-Every retrieval or prompt change must be measured with the eval harness. Record results in docs/EXPERIMENTS.md
 
 ## Stack
 Python 3.12, FastAPI, SQLAlchemy 2 (async), Alembic, PostgreSQL + pgvector,
